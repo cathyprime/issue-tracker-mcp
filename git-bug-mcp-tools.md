@@ -90,7 +90,8 @@ when issues are edited outside the server.
   labels and kind labels.
 - Configured kinds, states, series, and transition names appear as enums in the
   tool input schemas, so valid values are visible without calling
-  `describe_workflow`. The tool list is refreshed when the configuration changes.
+  `describe_workflow`. The tool list and schemas remain fixed for the server
+  process.
 - Every write returns the updated issue; no follow-up read is needed.
 - `dry_run: true` validates input and preconditions and returns a preview of
   the effects without writing anything.
@@ -370,6 +371,12 @@ because a cloned repository is untrusted input.
   suitable for reviewers.
 - **Sync enabled**: adds `sync`.
 - The repository is fixed at launch; no tool accepts a repository path.
+
+Workflow configuration is read and validated once at startup. Invalid
+configuration prevents startup; absent configuration uses the unconfigured
+workflow described above. Workflow rules remain fixed for the server process.
+Configuration file changes take effect only after restarting the server; there
+is no file watcher or reload mechanism.
 
 ## Design decisions
 
