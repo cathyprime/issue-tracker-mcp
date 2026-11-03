@@ -16,7 +16,8 @@ on. Without a configuration, it is a plain, structured git-bug interface.
 
 This document specifies the tools and results an agent sees. Implementation
 details (backend, configuration file format, precondition syntax, comment
-templates, locking) are out of scope.
+templates, locking) are out of scope here; see
+[Implementation boundaries](implementation-contracts.md).
 
 ## Concepts
 
@@ -66,8 +67,12 @@ With a configuration, only the configured states and transitions exist.
 - A ref is first interpreted as a key. If it matches no key, it is interpreted
   as a hash prefix. If both interpretations match different issues, the result
   is `ambiguous`.
-- Outputs always use the canonical ref: the formatted key, or the 7-character
-  hash prefix for issues without a key.
+- Outputs use a unique formatted key when available; otherwise they use the
+  shortest unambiguous hash prefix of at least 7 characters. Duplicate keys and
+  key/hash collisions must not produce an ambiguous canonical ref.
+- `id` is a 7-character display prefix, not a unique identifier. `full_id` is the
+  full git-bug issue ID. Full IDs are accepted as exact issue identities before
+  key interpretation, so ambiguity results always provide usable candidate refs.
 
 ## State consistency
 
@@ -85,6 +90,10 @@ when issues are edited outside the server.
 
 ## Common rules
 
+- The deployment model is one MCP server per repository, shared across linked
+  worktrees. It serializes tracker operations within the process. Direct CLI
+  writers can still interleave between native commands: version checks detect
+  observed conflicts but do not provide cross-process atomic compare-and-swap.
 - Every tool accepting `ref` accepts any ref form.
 - Only `transition` changes state or status. `update_issue` rejects state
   labels and kind labels.
@@ -92,9 +101,12 @@ when issues are edited outside the server.
   tool input schemas, so valid values are visible without calling
   `describe_workflow`. The tool list and schemas remain fixed for the server
   process.
-- Every write returns the updated issue; no follow-up read is needed.
-- `dry_run: true` validates input and preconditions and returns a preview of
-  the effects without writing anything.
+- Every issue write returns the observed issue summary when available, not a
+  fabricated post-write state. Read bodies/comments with `get_issues`. A failure
+  with unreadable state can omit `issue` and must report uncertain effects.
+- Where supported, `dry_run: true` validates input and preconditions and returns
+  a preview of the effects without writing anything. `add_comment` deliberately
+  has no dry-run parameter.
 - Long text is truncated explicitly, never silently; `truncated` says what was
   cut and how to fetch the rest.
 - Server metadata embedded in comments (for retry detection) is stripped from
@@ -102,36 +114,71 @@ when issues are edited outside the server.
 
 ### Retries
 
-Every write is safe to retry after a timeout or a `partial` outcome:
+Retry behavior depends on the operation and the available recovery evidence.
+Unkeyed creation and comment calls are not safe to repeat automatically after a
+timeout: the first call may have succeeded, and repeating it can create a
+duplicate. `sync` has separate remote-error handling and is not retried blindly.
 
 - **`transition` and `update_issue`** are recognized by content. The server
   writes the history comment first, tagged with a fingerprint of the call
   (tool, transition name, normalized fields); label and status changes follow.
-  A repeated call whose fingerprint matches the issue's latest server-written
-  comment completes any remaining steps, or returns `noop` if none remain.
+  A matching intent record plus compatible revision/state evidence identifies
+  an eligible retry. It completes confirmed remaining steps or returns `noop`.
+  A matching comment alone is not enough to replay a write over later edits.
 - **`create_issue` and `add_comment`** accept an optional `idempotency_key`,
-  because identical content may be intentional. A repeated call with the same
-  key returns `noop` and the existing issue. Reusing a key with different
-  content fails with `invalid_fields`. Keys are scoped to the repository for
-  `create_issue` and to the issue for `add_comment`. Without a key, these calls
-  are not deduplicated.
+  because identical content may be intentional. While the retry record remains
+  intact, a matching completed call returns `noop` and the existing issue; a
+  pending call resumes only with compatible evidence. Reusing a retained key
+  with different content fails with `invalid_fields`. Keys are scoped to the
+  repository for `create_issue` and to the issue for `add_comment`. Without a
+  key, these calls are not deduplicated.
 
-Content-based detection covers immediate retries. A stale retry, made after
-other writes to the same issue, is applied as a new call; pass `expect_version`
-to guard against that.
+**Removing retry metadata removes retry protection.** For example, replacing an
+issue body or comment through the CLI can erase its retry record. A later call
+with the same key can then be treated as new and create a duplicate; after
+restart, the server may have no evidence that the key was used. Content-based
+retry recognition also depends on retaining its record. The server preserves
+records during its own edits, but does not recover erased records from a separate
+index or historical key lookup. Ordinary validation and `expect_version` checks
+still apply; metadata removal does not bypass them. A retained but malformed or
+unreadable record is an error, not evidence that a key is unused.
+
+Content-based detection covers immediate retries. A completed operation followed
+by other writes is no longer an immediate retry; without `expect_version`, a
+matching call can be a new operation. Recognized incomplete operations with
+observed incompatible changes return `conflict`, never automatic replay. This
+includes metadata removal observed during a live call, but does not promise to
+detect a record that disappeared before retry lookup. Recognized safe
+retries are checked before rejecting the version change caused by that operation
+itself. Recovery preserves completed steps and never rolls back automatically.
+Separate CLI commands do not form an all-or-nothing transaction.
+
+### Text and unavailable metadata
+
+- Creation trims surrounding whitespace from title/body; title updates and new
+  comments also trim. Body updates preserve their text. The same operation-specific
+  normalization is used for validation, fingerprinting, preview, and execution.
+  Internal whitespace and line endings are not otherwise rewritten.
+- A missing comment creation time or edit flag is returned as `null`, never an
+  invented date or `false`. Nullable metadata does not affect comment identity,
+  text, ordering, or issue revision checks.
+- Server retry metadata is not user text. Clients must not submit the reserved
+  final-line metadata envelope described in [Write recovery](write-recovery.md).
 
 ## Result shapes
 
 ```ts
 type IssueRow = {
   ref: string            // canonical ref
-  id: string             // 7-character git-bug hash prefix
+  id: string             // 7-character display prefix; not necessarily unique
+  full_id: string        // stable, unambiguous git-bug issue identity
   title: string          // without the key prefix
   kind: string | null
   state: string          // configured state, or "inconsistent"
   status: "open" | "closed"
   labels: string[]       // all labels, including kind and state labels
   updated: string        // ISO 8601
+  diagnostics?: { code: string, message: string }[] // malformed kind/key claims
 }
 
 type Issue = IssueRow & {
@@ -142,21 +189,54 @@ type Issue = IssueRow & {
                                   // preconditions are not evaluated here
   version: string
   inconsistency?: { status: string, state_labels: string[] }
-  truncated?: { body?: boolean, comments_omitted?: number }
+  truncated?: {
+    body?: boolean
+    comments_omitted?: number
+    retrieve: Retrieval
+  }
 }
 
 type Comment = {
-  id: string
+  id: string             // full comment ID
   author: string
-  created: string
-  edited: boolean
+  created: string | null // ISO 8601, or unknown
+  edited: boolean | null // unknown is distinct from false
   text: string           // server metadata stripped
   transition?: string    // set when the comment was written by a transition
+  truncated?: true
+  retrieve?: Retrieval   // present with truncated
+}
+
+type Retrieval = {
+  tool: "get_issues"
+  arguments: { refs: string[], comments: "all", max_chars: null }
 }
 
 type Relation =
   | { name: string, ref: string, title: string, state: string, status: string }
   | { name: string, raw: string, unresolved: "not_found" | "ambiguous" }
+
+type Effect = {
+  step: number           // zero-based index in this operation's ordered plan
+  action: "create" | "comment" | "title" | "body"
+        | "remove_labels" | "add_labels" | "status" | "finalize"
+}
+
+type Effects = {
+  applied: Effect[]       // confirmed completed
+  remaining: Effect[]     // confirmed not yet executed
+  unknown: Effect[]       // completion cannot currently be established
+}
+
+type Outcome =
+  | { code: "done" | "noop" | "not_found" | "locked" }
+  | ({ code: "partial" } & Effects)
+  | { code: "ambiguous", candidates: IssueRow[] }
+  | { code: "wrong_state", actual: string, valid: string[] }
+  | { code: "precondition_failed", reasons: { path: string, message: string }[] }
+  | { code: "invalid_fields", errors: { path: string, message: string }[] }
+  | { code: "conflict", current_version: string | null, effects?: Effects }
+  | { code: "remote_error", message: string } // deferred sync only
 
 type WriteResult = {
   outcome: Outcome
@@ -176,15 +256,15 @@ type WriteResult = {
 
 | Outcome | Meaning | Expected agent reaction |
 |---|---|---|
-| `done` | The write was applied. | Continue. |
+| `done` | The write was verified, or the dry-run plan validated. | Continue. |
 | `noop` | Already applied; nothing changed. | Continue. |
-| `partial{applied, remaining}` | Some steps were applied before a failure. | Retry the same call. |
+| `partial{applied, remaining, unknown}` | The operation stopped; completion may be uncertain. | Reconcile unknown steps before continuing; never blindly repeat a non-idempotent step. |
 | `not_found` | No issue matches the ref. | Check the ref; search with `list_issues`. |
 | `ambiguous{candidates}` | The ref matches several issues. | Retry with a longer prefix or a candidate's ref. |
 | `wrong_state{actual, valid}` | The transition does not start from the current state. | Use one of `valid`, or report. |
 | `precondition_failed{reasons}` | Transition preconditions are unmet. | Resolve the reasons or report them. |
 | `invalid_fields{errors}` | Input failed validation; all errors listed. | Fix every listed field and retry. |
-| `conflict{current_version}` | `expect_version` is stale. | Re-read and decide again. |
+| `conflict{current_version, effects?}` | Stale version or incompatible interference. Confirmed/uncertain effects are retained. | Re-read and decide; do not overwrite intervening changes. |
 | `locked` | The repository is busy. | Retry later. |
 | `remote_error{message}` | `sync` failed at the remote. | Report; do not retry blindly. |
 
@@ -196,7 +276,14 @@ type WriteResult = {
 - Protocol-level errors are reserved for requests the server cannot interpret
   and for internal failures.
 - Read tools do not fail as a whole for missing issues: `list_issues` returns no
-  rows, and `get_issues` reports per-ref outcomes.
+  rows, and `get_issues` reports per-ref outcomes. Whole-call validation, lock,
+  or consistency failures return `{ outcome: Outcome, hint?: string }`.
+
+The table abbreviates the tagged JSON objects defined above. Error paths are
+JSON Pointers into arguments (for example `/fields/checks/0/outcome`) or configured
+preconditions (for example `/preconditions/1`). See
+[Wire details](implementation-contracts.md#wire-details) for deterministic ordering,
+pagination, normalization, and validation rules.
 
 ## Text rendering
 
@@ -206,7 +293,9 @@ model:
 
 - An `IssueRow` is one line: `TASK-14 [in-progress] Title (label, label)`.
 - An `Issue` is its row line, then the body, then each comment headed by its
-  id, author, date, and transition name if any.
+  id, author, date (or `date unknown`), and transition name if any. Truncated text
+  is explicitly marked with retrieval guidance; unknown edit status is not shown
+  as unedited.
 - A `WriteResult` is the outcome on the first line, then the issue row, then the
   preview or hint.
 
@@ -221,7 +310,9 @@ Parameters: none.
 
 Returns:
 
-- `identity`: the git-bug identity that writes are attributed to.
+- `identity`: `{ id, name }` for the selected git-bug identity, or `null` when
+  none is selected. Read-only operation needs no identity; writable startup
+  requires an existing selected identity and never creates/adopts one.
 - `kinds`: label, key pattern, series, default state, required labels.
 - `states`: status and label of each state.
 - `transitions`: kinds, source states, target state, field JSON Schema, and a
@@ -263,9 +354,10 @@ Reads one or more issues in full.
 | `relations` | boolean | `true` | Resolve relations to related issues' refs, titles, and states. |
 | `max_chars` | integer \| null | 8000 | Per body and per comment; `null` disables truncation. |
 
-Returns one entry per requested ref, in order: an `Issue`, or
-`{ ref, outcome: "not_found" | "ambiguous", candidates? }`. One bad ref does not
-fail the whole call.
+Returns `{ results: (Issue | { ref: string, outcome: Outcome, hint?: string })[] }`,
+in requested order, retaining duplicates. Each missing/ambiguous ref has its own
+outcome, including full-identity candidates. One bad ref does not hide valid
+entries. Malformed whole-call parameters fail validation before any reads.
 
 ### `create_issue`
 
@@ -278,7 +370,7 @@ Creates an issue in its kind's default state.
 | `body` | string | required | Markdown. |
 | `series` | string | none | Required when the kind defines series; selects the number range for the key. |
 | `labels` | string[] | none | Additional labels. Kind and state labels are rejected. |
-| `idempotency_key` | string | none | Deduplicates retries; see [Retries](#retries). |
+| `idempotency_key` | string | none | Deduplicates retries while the retry record is retained; see [Retries](#retries). |
 | `dry_run` | boolean | `false` | Preview includes the provisional key. |
 
 Returns `WriteResult`. Fails with `invalid_fields` for missing required labels,
@@ -311,7 +403,7 @@ Adds a free-form comment.
 |---|---|---|---|
 | `ref` | string | required | |
 | `text` | string | required | Markdown, non-empty. |
-| `idempotency_key` | string | none | Deduplicates retries; see [Retries](#retries). |
+| `idempotency_key` | string | none | Deduplicates retries while the retry record is retained; see [Retries](#retries). |
 | `expect_version` | string | none | Fails with `conflict` if stale. |
 
 Returns `WriteResult`.
@@ -342,10 +434,17 @@ Returns `WriteResult`.
 - Precondition checks are read-only. Examples: related issues are closed, a ref
   exists, a label is present or absent, a commit is an ancestor of a branch.
 
-### `sync`
+### `sync` (deferred)
 
-Exchanges issues with a remote. Present only when the server is started with
-sync enabled.
+Sync is outside the local-only scope. The server does not expose this tool or
+accept a sync-enabling mode; `server.sync_enabled` is false. No local operation
+implicitly contacts a remote.
+
+The following describes the future tool's design intent, not an available or
+finalized contract. Preview behavior, partial-result reporting, and interaction
+with read-only mode must be settled before sync is implemented.
+
+Exchanges issues with a remote when explicitly enabled at launch.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -369,7 +468,8 @@ because a cloned repository is untrusted input.
 - **Default**: all tools except `sync`.
 - **Read-only**: only `describe_workflow`, `list_issues`, and `get_issues`;
   suitable for reviewers.
-- **Sync enabled**: adds `sync`.
+- **Sync enabled (deferred)**: a future mode for adding `sync`; not accepted in
+  the local-only scope.
 - The repository is fixed at launch; no tool accepts a repository path.
 
 Workflow configuration is read and validated once at startup. Invalid
@@ -395,9 +495,10 @@ is no file watcher or reload mechanism.
 - **One issue per call.** Transitions never modify several issues at once
   (promoting an idea is `create_issue` followed by `transition`), so a failure
   stays local to one issue and is easy to retry.
-- **Writes start with the history comment.** If a write is interrupted, the
-  history already explains the intended change, and a retry can find and
-  complete it.
+- **Writes record intent before later effects.** Updates/transitions start with
+  a history comment; creation carries intent in the body. If interrupted, an
+  eligible retry can use retained intent and compatible evidence to complete
+  confirmed remaining steps.
 - **Modes and the repository are fixed at launch.** The server usually runs
   outside agent sandboxes, so neither repository content nor tool arguments may
   widen what it can do.
@@ -448,7 +549,7 @@ transition({ ref: "TASK-14", name: "submit", fields: { ... same ... } })
 create_issue({ kind: "task", series: "core", title: "Cache parsed input",
   body: "...", idempotency_key: "agent-2:cache-task" })
 // → done; issue.ref = "TASK-15"
-// repeated with the same idempotency_key → noop; issue.ref = "TASK-15"
+// repeated with the same idempotency_key, record retained → noop; issue.ref = "TASK-15"
 
 update_issue({ ref: "TASK-14", add_labels: ["state:done"], reason: "..." })
 // → invalid_fields; hint: "state labels change only through transitions: merge"
