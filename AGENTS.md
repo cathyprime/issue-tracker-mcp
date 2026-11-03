@@ -58,9 +58,14 @@ Required reading within this guide:
 - No unrequested commits, branches, pushes, merges, or branch/worktree deletion.
   Never sync tracker refs without an explicit request. Command execution
   permission is separate from authorization for the underlying task or action.
-- Stop completed tasks at the review gate. Authorized reviews and in-scope review
-  fixes may proceed; other tasks already selected in the same batch may continue.
-  A clean review does not authorize integration or another batch.
+- Run independent read-only review automatically after implementation and
+  validation of an authorized task; do not ask for separate review approval.
+  In-scope review fixes and fresh re-review are part of the same workflow.
+  If commits are not authorized, review the uncommitted changes using the
+  baseline, complete file set, and content hashes required below.
+- Stop completed tasks at the review gate after review and any in-scope fix loop;
+  other tasks already selected in the same batch may continue. A clean review
+  does not authorize commits, integration, or another batch.
 - Record unrelated suggestions as `kind:idea` issues through the coordinator,
   not extra code. Do not delete issues except ones created by mistake in the
   current interaction; otherwise close with an explanation.
@@ -129,7 +134,7 @@ A compact planning report should identify:
   `review-ready`; and keeps the task open until reviewed and integrated.
 - If commits are not authorized or validation is blocked, report the actual
   uncommitted/blocked state. Do not invent a commit, claim readiness, or close the
-  task. An explicitly permitted uncommitted review does not waive the normal
+  task. Automatic review of uncommitted changes does not waive the normal
   committed `review-ready` handoff.
 - Direct documentation-only work covered by the checkout exception may be
   closed by the coordinator after completion and validation. State explicitly
@@ -181,9 +186,9 @@ Implementation result:
 
 - Supply task, branch/worktree, exact base and reviewed commits, full task diff
   scope, and staged/unstaged/untracked state. A branch name alone is not a target.
-- For explicitly allowed uncommitted reviews, supply the comparison baseline,
-  complete reviewed file set including untracked files, and a content snapshot or
-  per-file hashes. Disclose exclusions. Do not create a commit just to get a target.
+- For uncommitted reviews, supply the comparison baseline, complete reviewed file
+  set including untracked files, and a content snapshot or per-file hashes.
+  Disclose exclusions. Do not create a commit just to get a target.
 - The coordinator freezes reviewed content and its baseline while any reviewer
   is active. No implementation/fix writes or Git operations may change the target
   until all reviewers finish or their cancellation is confirmed. Other worktrees
@@ -230,8 +235,10 @@ Implementation result:
    and run the required validation. Existing commit and sandbox permission
    requirements still apply; the fix loop grants no new commit authorization.
 5. After a validated fix commit, record changes/checks and the new commit, remove
-   `in-progress`, restore `review-ready`, and arrange authorized independent
-   re-review in a fresh read-only session with the full task/review history.
+   `in-progress`, restore `review-ready`, and automatically arrange independent
+   re-review in a fresh read-only session with the full task/review history. If
+   commits are not authorized, record the uncommitted state and updated content
+   hashes, then re-review without marking the task `review-ready`.
 6. Repeat for remaining accepted defects. Ask before scope/design changes; track
    unrelated ideas separately. Earlier approval does not cover a later commit.
 7. Once no required changes remain, report and stop at the review gate. Keep the
