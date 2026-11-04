@@ -39,7 +39,7 @@ same way.
 | Create | `bug new --non-interactive --title=TITLE --message=BODY` | One argument per option/value pair; supports leading dashes in text. |
 | Change title | `bug title edit FULL_ID --non-interactive --title=TITLE` | Preserving the workflow key is the domain layer's responsibility. |
 | Change body | `bug comment edit BODY_COMMENT_ID --non-interactive --message=BODY` | Use the body entry's comment ID, not an assumed issue-ID alias. |
-| Append comment | `bug comment new FULL_ID --non-interactive --file=-` | Feed comment text through stdin and close the stream. |
+| Append comment | `bug comment new FULL_ID --non-interactive --message=TEXT` | One option/value argument preserves column-zero Markdown `#` lines; file/stdin input strips them. |
 | Edit comment | `bug comment edit COMMENT_ID --non-interactive --message=TEXT` | Preserve exact replacement text; stdin/file editing trims it. |
 | Add/remove labels | `bug label new FULL_ID -- LABEL...`, `bug label rm FULL_ID -- LABEL...` | The delimiter protects leading-option labels. |
 | Set native status | `bug status close FULL_ID`, `bug status open FULL_ID` | `open`, not `reopen`, is the CLI command. |
@@ -57,6 +57,12 @@ than trigger an unverified fallback.
 Creation trims surrounding whitespace from title and body. Title edits and
 comment creation also trim; body/comment edits through `--message` preserve it,
 but edits through `--file` trim. Never substitute stdin for a preserving edit.
+For appends, use `--message`, not the file/stdin path that strips column-zero
+`#` lines. This append path removes one CR before each LF; encode each CRLF as
+CR-CR-LF to preserve the requested stored line endings.
+Preserving body/comment edits must not use that encoding. Apply argument-size
+preflight to the final encoded arguments; oversized appends must not fall back
+to the text-changing file/stdin path.
 Normalization is operation-specific, not a universal trim rule. Empty body and
 empty title are different cases. The adapter must not promise byte-preserving
 text round trips without a compatible encoding and explicit public normalization
